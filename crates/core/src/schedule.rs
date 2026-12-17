@@ -29,13 +29,14 @@
 //! day-of-week matches. See [`CronExpr::day_fields_are_or`]. Day-of-week folds
 //! `7` onto `0` (both Sunday).
 
+use std::collections::VecDeque;
 use std::iter::FusedIterator;
 
 use chrono::offset::MappedLocalTime;
 use chrono::{DateTime, Datelike, Duration, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 
-use crate::ast::{CronExpr, Field, FieldKind, StepBase, Term};
+use crate::ast::{CronExpr, Dialect, Field, FieldKind, StepBase, Term};
 
 /// How far ahead (in days) the iterator scans before giving up on a
 /// never-firing expression (e.g. `0 0 30 2 *`). Generous enough to reach many
@@ -80,30 +81,28 @@ pub struct Run {
     pub wall: NaiveDateTime,
     /// How `wall` resolves against the zone.
     pub kind: RunKind,
+    /// The actual occurrence represented by this item. Ambiguous wall times
+    /// produce one item per instant; nonexistent times have no occurrence.
+    occurrence: Option<DateTime<Tz>>,
 }
 
 impl Run {
-    /// Whether this run actually fires. Only [`RunKind::Nonexistent`] does not.
+    /// Whether this item represents an actual firing rather than a nonexistent
+    /// wall time.
     pub fn fires(&self) -> bool {
-        !matches!(self.kind, RunKind::Nonexistent)
+        self.occurrence.is_some()
     }
 
-    /// The UTC instant of the (earliest) firing, or `None` if it does not fire.
+    /// The UTC instant represented by this item, or `None` for a nonexistent
+    /// wall time.
     pub fn utc(&self) -> Option<DateTime<Utc>> {
-        match self.kind {
-            RunKind::Normal { utc, .. } => Some(utc),
-            RunKind::Ambiguous { first, .. } => Some(first.with_timezone(&Utc)),
-            RunKind::Nonexistent => None,
-        }
+        self.occurrence.map(|local| local.with_timezone(&Utc))
     }
 
-    /// The local instant of the (earliest) firing, or `None` if it does not fire.
+    /// The local instant represented by this item, or `None` for a nonexistent
+    /// wall time.
     pub fn local(&self) -> Option<DateTime<Tz>> {
-        match self.kind {
-            RunKind::Normal { local, .. } => Some(local),
-            RunKind::Ambiguous { first, .. } => Some(first),
-            RunKind::Nonexistent => None,
-        }
+        self.occurrence
     }
 }
 
@@ -120,10 +119,10 @@ pub fn next_runs(expr: &CronExpr, after: DateTime<Tz>, count: usize) -> Vec<Run>
 
 /// A lazy iterator over an expression's runs, strictly after an anchor.
 ///
-/// Yields a classified [`Run`] for **every** matching wall-clock time, including
-/// nonexistent and ambiguous ones. It is fused; `next()` returning `None` means
-/// either the year field is exhausted *or* the internal scan horizon was reached
-/// without a match (a never-firing expression) — the two are not distinguished.
+/// Yields a classified [`Run`] for every matching wall-clock time, including
+/// nonexistent times. Ambiguous wall times yield one item per actual occurrence,
+/// ordered by instant. It is fused; `next()` returning `None` means either the
+/// year field is exhausted or the internal scan horizon was reached.
 #[derive(Debug)]
 pub struct RunIterator<'a> {
     expr: &'a CronExpr,
@@ -131,6 +130,10 @@ pub struct RunIterator<'a> {
     cursor: NaiveDateTime,
     step: Duration,
     limit: NaiveDateTime,
+    after: DateTime<Utc>,
+    deferred_ambiguous: VecDeque<Run>,
+    buffered: Option<Run>,
+    draining_ambiguous: bool,
     done: bool,
 }
 
@@ -157,9 +160,26 @@ impl<'a> RunIterator<'a> {
                 .and_then(|t| t.with_nanosecond(0))
                 .unwrap_or(anchor)
         };
-        let cursor = truncated
+        let mut cursor = truncated
             .checked_add_signed(step)
             .unwrap_or(NaiveDateTime::MAX);
+        if matches!(
+            tz.from_local_datetime(&anchor),
+            MappedLocalTime::Ambiguous(_, _)
+        ) {
+            let mut first_ambiguous = truncated;
+            while let Some(previous) = first_ambiguous.checked_sub_signed(step) {
+                if matches!(
+                    tz.from_local_datetime(&previous),
+                    MappedLocalTime::Ambiguous(_, _)
+                ) {
+                    first_ambiguous = previous;
+                } else {
+                    break;
+                }
+            }
+            cursor = first_ambiguous;
+        }
         let limit = anchor
             .checked_add_signed(Duration::days(SCAN_DAYS))
             .unwrap_or(NaiveDateTime::MAX);
@@ -170,6 +190,10 @@ impl<'a> RunIterator<'a> {
             cursor,
             step,
             limit,
+            after: after.with_timezone(&Utc),
+            deferred_ambiguous: VecDeque::new(),
+            buffered: None,
+            draining_ambiguous: false,
             done: false,
         }
     }
@@ -182,8 +206,20 @@ impl Iterator for RunIterator<'_> {
         if self.done {
             return None;
         }
+        if self.draining_ambiguous {
+            if let Some(run) = self.deferred_ambiguous.pop_front() {
+                return Some(run);
+            }
+            self.draining_ambiguous = false;
+            if let Some(run) = self.buffered.take() {
+                return Some(run);
+            }
+        }
         loop {
             if self.cursor > self.limit {
+                if let Some(run) = self.deferred_ambiguous.pop_front() {
+                    return Some(run);
+                }
                 self.done = true;
                 return None;
             }
@@ -207,11 +243,55 @@ impl Iterator for RunIterator<'_> {
                 Some(next) => next,
                 None => NaiveDateTime::MAX, // forces termination next round
             };
-            if time_matches(self.expr, wall) {
-                return Some(Run {
-                    wall,
-                    kind: classify(self.tz, wall),
-                });
+            if !time_matches(self.expr, wall) {
+                continue;
+            }
+
+            match classify(self.tz, wall) {
+                RunKind::Normal { local, utc } if utc > self.after => {
+                    let run = Run {
+                        wall,
+                        kind: RunKind::Normal { local, utc },
+                        occurrence: Some(local),
+                    };
+                    if !self.deferred_ambiguous.is_empty() {
+                        self.buffered = Some(run);
+                        self.draining_ambiguous = true;
+                        return self.deferred_ambiguous.pop_front();
+                    }
+                    return Some(run);
+                }
+                RunKind::Ambiguous { first, second } => {
+                    let first_utc = first.with_timezone(&Utc);
+                    let second_utc = second.with_timezone(&Utc);
+                    if first_utc > self.after {
+                        self.deferred_ambiguous.push_back(Run {
+                            wall,
+                            kind: RunKind::Ambiguous { first, second },
+                            occurrence: Some(second),
+                        });
+                        return Some(Run {
+                            wall,
+                            kind: RunKind::Ambiguous { first, second },
+                            occurrence: Some(first),
+                        });
+                    }
+                    if second_utc > self.after {
+                        self.deferred_ambiguous.push_back(Run {
+                            wall,
+                            kind: RunKind::Ambiguous { first, second },
+                            occurrence: Some(second),
+                        });
+                    }
+                }
+                RunKind::Nonexistent => {
+                    return Some(Run {
+                        wall,
+                        kind: RunKind::Nonexistent,
+                        occurrence: None,
+                    });
+                }
+                RunKind::Normal { .. } => {}
             }
         }
     }
@@ -243,12 +323,21 @@ pub fn matches(expr: &CronExpr, when: NaiveDateTime) -> bool {
 /// the OR-trap. Depends only on the calendar date, so a failing date lets the
 /// iterator skip the whole day.
 fn date_matches(expr: &CronExpr, when: NaiveDateTime) -> bool {
-    if !numeric_matches(&expr.month, when.month()) {
+    if !numeric_matches(&expr.month, when.month(), None) {
         return false;
     }
     if let Some(year) = &expr.year {
         let y = when.year();
-        if y < 0 || !numeric_matches(year, y as u32) {
+        let (year_min, default_year_max) = FieldKind::Year.bounds();
+        let year_max = match expr.dialect {
+            Dialect::Quartz => 2099,
+            Dialect::Aws => 2199,
+            _ => default_year_max,
+        };
+        if y < year_min as i32
+            || y > year_max as i32
+            || !numeric_matches(year, y as u32, Some(year_max))
+        {
             return false;
         }
     }
@@ -266,11 +355,12 @@ fn date_matches(expr: &CronExpr, when: NaiveDateTime) -> bool {
 /// The time half of [`matches`]: optional second, minute, and hour.
 fn time_matches(expr: &CronExpr, when: NaiveDateTime) -> bool {
     if let Some(second) = &expr.second {
-        if !numeric_matches(second, when.second()) {
+        if !numeric_matches(second, when.second(), None) {
             return false;
         }
     }
-    numeric_matches(&expr.minute, when.minute()) && numeric_matches(&expr.hour, when.hour())
+    numeric_matches(&expr.minute, when.minute(), None)
+        && numeric_matches(&expr.hour, when.hour(), None)
 }
 
 /// Midnight at the start of the day after `when`, or `None` at the end of the
@@ -281,22 +371,22 @@ fn next_midnight(when: NaiveDateTime) -> Option<NaiveDateTime> {
 
 /// Match an ordinary numeric field (second/minute/hour/month/year): no folding,
 /// no day extensions.
-fn numeric_matches(field: &Field, value: u32) -> bool {
+fn numeric_matches(field: &Field, value: u32, max_override: Option<u32>) -> bool {
     field
         .terms
         .iter()
-        .any(|term| plain_matches(term, value, field.kind, false))
+        .any(|term| plain_matches(term, value, field.kind, false, max_override))
 }
 
 /// Match the day-of-month field. Quartz `L`/`W` extensions are not yet
-/// evaluated (the parser rejects them before v0.4), so they never match here.
+/// evaluated; the parser currently rejects those tokens.
 fn day_of_month_matches(field: &Field, day: u32) -> bool {
     field.terms.iter().any(|term| match term {
         Term::LastDayOfMonth
         | Term::LastDayOfMonthOffset(_)
         | Term::NearestWeekday(_)
-        | Term::LastWeekday => false, // TODO(v0.4): evaluate against the date
-        other => plain_matches(other, day, field.kind, false),
+        | Term::LastWeekday => false, // TODO: evaluate against the date
+        other => plain_matches(other, day, field.kind, false, None),
     })
 }
 
@@ -304,21 +394,27 @@ fn day_of_month_matches(field: &Field, day: u32) -> bool {
 /// are not yet evaluated.
 fn day_of_week_matches(field: &Field, weekday: u32) -> bool {
     field.terms.iter().any(|term| match term {
-        Term::NthWeekday { .. } | Term::LastWeekdayOfMonth(_) => false, // TODO(v0.4)
-        other => plain_matches(other, weekday, field.kind, true),
+        Term::NthWeekday { .. } | Term::LastWeekdayOfMonth(_) => false, // TODO: evaluate against the date
+        other => plain_matches(other, weekday, field.kind, true, None),
     })
 }
 
 /// Match one ordinary term (`*`, `?`, single, range, step) against a value,
 /// optionally folding `7` onto `0` for day-of-week. Day-extension terms return
 /// `false` (their callers handle them).
-fn plain_matches(term: &Term, value: u32, kind: FieldKind, fold7: bool) -> bool {
+fn plain_matches(
+    term: &Term,
+    value: u32,
+    kind: FieldKind,
+    fold7: bool,
+    max_override: Option<u32>,
+) -> bool {
     match term {
         Term::All | Term::NoSpecific => true,
         Term::Single(v) => eq_fold(*v, value, fold7),
         Term::Range(a, b) => (*a..=*b).any(|k| eq_fold(k, value, fold7)),
         Term::Step { base, step } => {
-            let (start, end) = step_bounds(base, kind);
+            let (start, end) = step_bounds(base, kind, max_override);
             (start..=end)
                 .step_by(*step as usize)
                 .any(|k| eq_fold(k, value, fold7))
@@ -338,8 +434,9 @@ fn eq_fold(candidate: u32, value: u32, fold7: bool) -> bool {
 
 /// The inclusive `(start, end)` a step iterates over, given its base and the
 /// field's bounds.
-fn step_bounds(base: &StepBase, kind: FieldKind) -> (u32, u32) {
-    let (min, max) = kind.bounds();
+fn step_bounds(base: &StepBase, kind: FieldKind, max_override: Option<u32>) -> (u32, u32) {
+    let (min, default_max) = kind.bounds();
+    let max = max_override.unwrap_or(default_max);
     match base {
         StepBase::Whole => (min, max),
         StepBase::From(m) => (*m, max),
@@ -419,6 +516,56 @@ mod tests {
     }
 
     #[test]
+    fn next_runs_include_both_fall_back_occurrences() {
+        let expr = parse("30 1 * * *").unwrap();
+        let after = at(New_York, 2026, 10, 31, 12, 0);
+        let runs = next_runs(&expr, after, 2);
+        assert_eq!(runs.len(), 2);
+        assert!(runs
+            .iter()
+            .all(|run| matches!(run.kind, RunKind::Ambiguous { .. })));
+        assert_eq!(runs[0].wall, naive(2026, 11, 1, 1, 30));
+        assert_eq!(runs[1].wall, naive(2026, 11, 1, 1, 30));
+        assert!(runs[0].utc().unwrap() < runs[1].utc().unwrap());
+    }
+
+    #[test]
+    fn next_runs_from_first_fold_continue_into_second_fold() {
+        let expr = parse("* * * * *").unwrap();
+        let wall = naive(2026, 11, 1, 1, 59);
+        let MappedLocalTime::Ambiguous(first, _) = New_York.from_local_datetime(&wall) else {
+            panic!("expected an ambiguous wall time");
+        };
+        let after = first;
+        let runs = next_runs(&expr, after, 3);
+        let expected = [
+            chrono::Utc.with_ymd_and_hms(2026, 11, 1, 6, 0, 0).unwrap(),
+            chrono::Utc.with_ymd_and_hms(2026, 11, 1, 6, 1, 0).unwrap(),
+            chrono::Utc.with_ymd_and_hms(2026, 11, 1, 6, 2, 0).unwrap(),
+        ];
+        assert_eq!(
+            runs.iter()
+                .map(|run| run.utc().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn next_runs_from_second_fold_never_return_past_instants() {
+        let expr = parse("* * * * *").unwrap();
+        let wall = naive(2026, 11, 1, 1, 30);
+        let MappedLocalTime::Ambiguous(_, second) = New_York.from_local_datetime(&wall) else {
+            panic!("expected an ambiguous wall time");
+        };
+        let runs = next_runs(&expr, second, 3);
+        let after_utc = second.with_timezone(&Utc);
+        assert!(runs.iter().all(|run| run.utc().unwrap() > after_utc));
+        assert_eq!(runs[0].wall, naive(2026, 11, 1, 1, 31));
+        assert_eq!(runs[0].local().unwrap().format("%Z").to_string(), "EST");
+    }
+
+    #[test]
     fn fall_back_run_is_ambiguous() {
         // 2026-11-01 01:30 America/New_York occurs twice (fall back).
         let expr = parse("30 1 * * *").unwrap();
@@ -431,6 +578,85 @@ mod tests {
             other => panic!("expected Ambiguous, got {other:?}"),
         }
         assert!(run.fires());
+    }
+
+    #[test]
+    fn stepped_years_respect_dialect_upper_bounds() {
+        let quartz = crate::parser::parse_with(
+            "0 0 0 ? * 6 2090/10",
+            &crate::parser::ParseOptions::new().with_dialect(Dialect::Quartz),
+        )
+        .unwrap();
+        let aws = crate::parser::parse_with(
+            "0 0 ? * 6 2090/10",
+            &crate::parser::ParseOptions::new().with_dialect(Dialect::Aws),
+        )
+        .unwrap();
+        let quartz_wildcard = crate::parser::parse_with(
+            "0 0 0 ? * 6 */10",
+            &crate::parser::ParseOptions::new().with_dialect(Dialect::Quartz),
+        )
+        .unwrap();
+        let aws_wildcard = crate::parser::parse_with(
+            "0 0 ? * 6 */10",
+            &crate::parser::ParseOptions::new().with_dialect(Dialect::Aws),
+        )
+        .unwrap();
+        let first_friday_of_2100 = naive(2100, 1, 1, 0, 0);
+
+        assert!(!matches(&quartz, first_friday_of_2100));
+        assert!(matches(&aws, first_friday_of_2100));
+        assert!(!matches(&quartz_wildcard, first_friday_of_2100));
+        assert!(matches(&aws_wildcard, first_friday_of_2100));
+    }
+
+    #[test]
+    fn wildcard_years_respect_dialect_lower_and_upper_bounds() {
+        let quartz = crate::parser::parse_with(
+            "0 0 0 * * ? *",
+            &crate::parser::ParseOptions::new().with_dialect(Dialect::Quartz),
+        )
+        .unwrap();
+        let aws = crate::parser::parse_with(
+            "0 0 * * ? *",
+            &crate::parser::ParseOptions::new().with_dialect(Dialect::Aws),
+        )
+        .unwrap();
+
+        assert!(!matches(&quartz, naive(1969, 1, 1, 0, 0)));
+        assert!(matches(&quartz, naive(2099, 1, 1, 0, 0)));
+        assert!(!matches(&quartz, naive(2100, 1, 1, 0, 0)));
+        assert!(!matches(&aws, naive(1969, 1, 1, 0, 0)));
+        assert!(matches(&aws, naive(2199, 1, 1, 0, 0)));
+        assert!(!matches(&aws, naive(2200, 1, 1, 0, 0)));
+    }
+
+    #[test]
+    fn sunday_step_from_saturday_stays_within_kubernetes_and_github_bounds() {
+        for dialect in [Dialect::Kubernetes, Dialect::GithubActions] {
+            let expression = crate::parser::parse_with(
+                "0 0 * * 6/2",
+                &crate::parser::ParseOptions::new().with_dialect(dialect),
+            )
+            .unwrap();
+            assert!(matches(&expression, naive(2026, 7, 25, 0, 0)));
+            assert!(!matches(&expression, naive(2026, 7, 26, 0, 0)));
+        }
+    }
+
+    #[test]
+    fn second_fold_occurrence_is_returned_when_year_bound_exhausts() {
+        let expr = crate::parser::parse_with(
+            "0 30 1 1 11 ? 2026",
+            &crate::parser::ParseOptions::new().with_dialect(Dialect::Quartz),
+        )
+        .unwrap();
+        let runs = next_runs(&expr, at(New_York, 2026, 11, 1, 0, 0), 2);
+
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].wall, naive(2026, 11, 1, 1, 30));
+        assert_eq!(runs[1].wall, naive(2026, 11, 1, 1, 30));
+        assert!(runs[0].utc().unwrap() < runs[1].utc().unwrap());
     }
 
     #[test]

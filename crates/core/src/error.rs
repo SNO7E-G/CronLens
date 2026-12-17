@@ -58,6 +58,13 @@ pub enum CronError {
         kind: FieldError,
     },
 
+    /// The expression violates a cross-field rule of its dialect.
+    #[error("{dialect} expression: {message}")]
+    DialectRule {
+        dialect: Dialect,
+        message: &'static str,
+    },
+
     /// Several independent errors from one validation pass (used by the
     /// error-collecting validator rather than the fail-fast parser).
     #[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
@@ -116,6 +123,9 @@ pub enum FieldError {
         token: &'static str,
         field: FieldKind,
     },
+
+    #[error("'?' must be the only value in the {0} field")]
+    QuestionMarkMustBeAlone(FieldKind),
 
     #[error("'{token}' requires the {dialect} dialect")]
     RequiresDialect {

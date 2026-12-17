@@ -28,8 +28,9 @@ pub mod error;
 pub mod parser;
 pub mod schedule;
 
-pub use analyze::{dst_warnings, DstWarning, DstWarningKind};
+pub use analyze::{dst_warnings, overlap_warnings, DstWarning, DstWarningKind, OverlapWarning};
 pub use ast::{CronExpr, Dialect, Field, FieldKind, Term};
+pub use convert::{convert, Conversion, ConversionError, ConversionTarget, ConversionWarning};
 pub use describe::{describe, describe_with, DescribeOptions};
 pub use error::{CronError, FieldError, Result};
 pub use parser::{parse, parse_with, ParseOptions};

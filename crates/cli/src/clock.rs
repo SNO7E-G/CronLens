@@ -33,10 +33,14 @@ pub fn resolve_anchor(from: Option<&str>, tz: Tz) -> Result<DateTime<Tz>, String
     }
 }
 
-/// Parse a `--from` value as local wall-clock time in `tz`. Accepts a date, a
-/// date and time, and `T`- or space-separated forms.
+/// Parse a `--from` value as a local wall time in `tz`, or as an RFC3339
+/// instant when it includes an explicit UTC offset.
 fn parse_anchor(input: &str, tz: Tz) -> Result<DateTime<Tz>, String> {
     let s = input.trim();
+
+    if let Ok(explicit) = DateTime::parse_from_rfc3339(s) {
+        return Ok(explicit.with_timezone(&tz));
+    }
 
     let naive = parse_naive(s).ok_or_else(|| {
         format!("could not parse --from '{input}' (try 2026-07-22, '2026-07-22 14:30', or 2026-07-22T14:30:00)")
@@ -84,4 +88,26 @@ fn parse_naive(s: &str) -> Option<NaiveDateTime> {
         return date.and_hms_opt(0, 0, 0);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono_tz::America::New_York;
+
+    #[test]
+    fn from_accepts_an_explicit_offset_to_select_a_fold_occurrence() {
+        let anchor = parse_anchor("2026-11-01T01:30:00-05:00", New_York).unwrap();
+        assert_eq!(anchor.format("%z").to_string(), "-0500");
+        assert_eq!(
+            anchor.with_timezone(&Utc).to_rfc3339(),
+            "2026-11-01T06:30:00+00:00"
+        );
+    }
+
+    #[test]
+    fn offset_free_ambiguous_from_defaults_to_the_earlier_occurrence() {
+        let anchor = parse_anchor("2026-11-01 01:30", New_York).unwrap();
+        assert_eq!(anchor.format("%z").to_string(), "-0400");
+    }
 }

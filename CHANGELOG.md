@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
+A safer review loop, initial crontab linting, and a limited interop preview.
+
+### Added
+
+- Detect fixed-duration overlaps among actual starts in the requested upcoming
+  run window with `--duration`.
+- Add initial `cronlens lint <file>` support for five-field crontabs, optional
+  system-crontab usernames, semantic duplicates, day-field OR-trap, every-minute
+  schedules, and compatible synchronized starts.
+- Add loss-aware `--to` conversion for POSIX, Quartz, AWS EventBridge,
+  Kubernetes, and GitHub Actions cron expressions. Conversion reports dropped
+  seconds/year restrictions and GitHub Actions' separately configured timezone
+  metadata, and rejects day-field combinations it cannot preserve. systemd and
+  Quartz `L`/`W`/`#` parsing remain unsupported.
+
+### Fixed
+
+- Normalize Quartz/AWS weekday numbering and validate their `?` day-field rules.
+- Preserve chronological run ordering through both occurrences of a fall-back hour.
+- Default GitHub Actions schedules to UTC while allowing an explicit IANA timezone to be modeled.
+- Honor `--format json` for schedule diffs and operational/parse errors.
+- Build manually dispatched releases from the requested tag and test before packaging.
+- Count both actual fall-back occurrences in upcoming runs.
+
+### Deferred
+
+- Broader lint rules, SARIF output, Quartz `L` / `W` / `#` day extensions,
+  `--dst-policy`, richer overlap analysis, and deterministic English-to-cron
+  generation.
+
+[0.5.0]: https://github.com/SNO7E-G/CronLens/releases/tag/v0.5.0
+
 ## [0.4.0] - 2026-07-31
 
 Reviewing schedule changes, and the gotcha nobody knows.

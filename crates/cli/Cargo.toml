@@ -1,6 +1,6 @@
 [package]
 name = "cronlens-cli"
-description = "cronlens — cron for humans, with a safety net. Translate, schedule, and lint cron expressions from the terminal."
+description = "cronlens — explain, analyze, lint, and convert cron schedules from the terminal."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -23,3 +23,6 @@ anstream.workspace = true
 anstyle.workspace = true
 iana-time-zone.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+chrono-tz.workspace = true

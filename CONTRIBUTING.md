@@ -37,8 +37,9 @@ cargo test --workspace
 
 - **Formatting** is enforced (`cargo fmt --all --check`).
 - **Clippy** runs with warnings denied.
-- **Snapshot tests** use [`insta`](https://insta.rs). When you intentionally
-  change output, review and accept snapshots with `cargo insta review`.
+- Translation expectations are kept in the golden test corpus. When changing
+  output intentionally, update the expected strings and explain the behavior in
+  the PR.
 
 ## Commit messages
 

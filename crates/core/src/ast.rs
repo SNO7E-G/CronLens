@@ -1,7 +1,7 @@
 //! The dialect-independent abstract syntax tree for a cron schedule.
 //!
 //! Every part of the engine — [`crate::parser`], [`describe`](mod@crate::describe),
-//! [`crate::schedule`], [`crate::analyze`] and [`crate::convert`] — operates on
+//! [`crate::schedule`], [`crate::analyze`] and [`mod@crate::convert`] — operates on
 //! this single representation. Parsers translate a concrete dialect (POSIX,
 //! Quartz, AWS, …) into a [`CronExpr`]; everything downstream stays
 //! dialect-agnostic.
@@ -59,7 +59,8 @@ pub enum Dialect {
     /// Kubernetes `CronJob`: POSIX 5-field, but scheduled against
     /// `.spec.timeZone` rather than the node clock.
     Kubernetes,
-    /// GitHub Actions `on.schedule`: POSIX 5-field, **UTC only**.
+    /// GitHub Actions `on.schedule`: 5-field cron; defaults to UTC, with an
+    /// optional IANA timezone configured separately in workflow metadata.
     GithubActions,
     /// A 6-field expression with a leading **seconds** field (no year).
     UnixSeconds,
@@ -70,7 +71,10 @@ pub enum Dialect {
 }
 
 impl Dialect {
-    /// Whether this dialect supports the Quartz `? L W #` extension tokens.
+    /// Whether this dialect permits the `?` no-specific-value marker.
+    ///
+    /// The AST models Quartz `L`/`W`/`#` terms, but the parser does not yet
+    /// accept those extensions.
     pub const fn supports_special_tokens(self) -> bool {
         matches!(self, Dialect::Quartz | Dialect::Aws)
     }
@@ -109,17 +113,17 @@ pub enum FieldKind {
     DayOfMonth,
     Month,
     /// Day of week. **AST values are always normalized to Vixie numbering**:
-    /// `0..=7` where both `0` and `7` mean Sunday. Dialects that number days
-    /// differently (Quartz/AWS use `1..=7` with `1` = Sunday) must be renumbered
-    /// into this scheme by their parser and back out by the converter, so that a
-    /// `Term::Single(1)` means the same day everywhere downstream.
+    /// `0..=7` where both `0` and `7` mean Sunday. Quartz/AWS numeric weekdays
+    /// are normalized by the parser, so a `Term::Single(1)` means Monday in
+    /// every supported dialect.
     DayOfWeek,
     Year,
 }
 
 impl FieldKind {
-    /// The inclusive `(min, max)` range of raw numeric values accepted in this
-    /// field. Day-of-week uses `0..=7` so that both `0` and `7` mean Sunday.
+    /// The broad inclusive value range represented by this field in the AST.
+    /// Parsers apply narrower dialect-specific limits where needed. Day-of-week
+    /// uses `0..=7` so that both `0` and `7` mean Sunday.
     pub const fn bounds(self) -> (u32, u32) {
         match self {
             FieldKind::Second => (0, 59),
@@ -128,7 +132,7 @@ impl FieldKind {
             FieldKind::DayOfMonth => (1, 31),
             FieldKind::Month => (1, 12),
             FieldKind::DayOfWeek => (0, 7),
-            FieldKind::Year => (1970, 2099),
+            FieldKind::Year => (1970, 2199),
         }
     }
 

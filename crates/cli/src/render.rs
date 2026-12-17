@@ -3,7 +3,7 @@
 
 use anstyle::{AnsiColor, Color, Style};
 use cronlens_core::error::CronError;
-use cronlens_core::{DstWarning, DstWarningKind, Run, RunKind, Tz};
+use cronlens_core::{DstWarning, DstWarningKind, OverlapWarning, Run, RunKind, Tz};
 
 const RED: Style = Style::new()
     .fg_color(Some(Color::Ansi(AnsiColor::Red)))
@@ -24,6 +24,13 @@ pub fn print_or_trap_note() {
     );
 }
 
+/// Explain that GitHub Actions defaults to UTC unless workflow metadata sets a timezone.
+pub fn print_github_actions_timezone_note() {
+    anstream::println!(
+        "{YELLOW}⚠{YELLOW:#} GitHub Actions schedules default to UTC; configure schedule.timezone for another IANA timezone."
+    );
+}
+
 /// Print DST warnings (spring-forward skips, fall-back doubles). Colored via
 /// `anstream`, so it degrades cleanly when piped or under `NO_COLOR`.
 pub fn print_warnings(warnings: &[DstWarning]) {
@@ -41,6 +48,34 @@ pub fn print_warnings(warnings: &[DstWarning]) {
                 "{YELLOW}⚠{YELLOW:#} {wall} occurs twice (fall-back) — this run may fire TWICE."
             ),
         }
+    }
+}
+
+/// Report pairs of actual executions whose fixed-duration lifetimes overlap.
+pub fn print_overlap_warnings(warnings: &[OverlapWarning]) {
+    if warnings.is_empty() {
+        return;
+    }
+    println!();
+    for warning in warnings {
+        let previous = warning.previous_start.format("%Y-%m-%d %H:%M:%S UTC");
+        let next = warning.next_start.format("%Y-%m-%d %H:%M:%S UTC");
+        let overlap_by = format_duration(warning.overlap_by);
+        anstream::println!(
+            "{YELLOW}⚠{YELLOW:#} Run at {previous} is still active when {next} starts; {overlap_by} overlap ({} concurrent runs).",
+            warning.concurrent_runs
+        );
+    }
+}
+
+fn format_duration(duration: std::time::Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds.is_multiple_of(3600) {
+        format!("{}h", seconds / 3600)
+    } else if seconds.is_multiple_of(60) {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{seconds}s")
     }
 }
 

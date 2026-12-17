@@ -2,21 +2,30 @@
 //!
 //! The parser auto-detects the dialect from field count and token shape unless
 //! one is pinned via [`ParseOptions::dialect`]. It resolves nicknames
-//! (`@daily`, …), name aliases (`JAN`, `MON`), and the Quartz/AWS extension
-//! tokens (`? L W #`), producing precise [`CronError`]s with the offending
-//! token and its span on failure.
+//! (`@daily`, …), name aliases (`JAN`, `MON`), and the Quartz/AWS `?` marker,
+//! producing precise [`CronError`]s with the offending token and its span on
+//! failure. Quartz `L`/`W`/`#` day extensions are not yet implemented.
 
 use crate::ast::{CronExpr, Dialect, Field, FieldKind, Span, StepBase, Term};
 use crate::error::{CronError, FieldCount, FieldError, Result};
 
 /// Knobs controlling how an expression is parsed.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ParseOptions {
     /// Pin a dialect. `None` auto-detects from field count and tokens.
     pub dialect: Option<Dialect>,
     /// For an ambiguous 6-field expression, treat the leading field as
     /// **seconds** (`true`) rather than a trailing **year** (`false`).
     pub prefer_seconds: bool,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        Self {
+            dialect: None,
+            prefer_seconds: true,
+        }
+    }
 }
 
 impl ParseOptions {
@@ -52,7 +61,7 @@ pub fn parse_with(input: &str, options: &ParseOptions) -> Result<CronExpr> {
         .map(|(tok, span)| (tok, Some(span)))
         .collect();
 
-    build_expr(&tokens, options.dialect, normalized)
+    build_expr(&tokens, options.dialect, options.prefer_seconds, normalized)
 }
 
 /// Trim the input and collapse any run of whitespace to a single space.
@@ -105,7 +114,7 @@ fn parse_nickname(normalized: &str) -> Result<CronExpr> {
     // Spans are meaningless once we've swapped in the expanded literal: it no
     // longer corresponds byte-for-byte to what the user typed.
     let tokens: Vec<(&str, Option<Span>)> = expanded.split(' ').map(|tok| (tok, None)).collect();
-    build_expr(&tokens, Some(Dialect::Posix), expanded.to_string())
+    build_expr(&tokens, Some(Dialect::Posix), true, expanded.to_string())
 }
 
 const POSIX5: [FieldKind; 5] = [
@@ -154,6 +163,7 @@ const QUARTZ7: [FieldKind; 7] = [
 fn resolve_layout(
     pinned: Option<Dialect>,
     found: usize,
+    prefer_seconds: bool,
 ) -> Result<(Dialect, &'static [FieldKind])> {
     if let Some(d) = pinned {
         return match d {
@@ -207,7 +217,8 @@ fn resolve_layout(
 
     match found {
         5 => Ok((Dialect::Posix, &POSIX5)),
-        6 => Ok((Dialect::UnixSeconds, &UNIX_SECONDS6)),
+        6 if prefer_seconds => Ok((Dialect::UnixSeconds, &UNIX_SECONDS6)),
+        6 => Ok((Dialect::Aws, &AWS6)),
         7 => Ok((Dialect::Quartz, &QUARTZ7)),
         _ => Err(CronError::FieldCount {
             dialect: None,
@@ -222,16 +233,17 @@ fn resolve_layout(
 fn build_expr(
     tokens: &[(&str, Option<Span>)],
     pinned: Option<Dialect>,
+    prefer_seconds: bool,
     source: String,
 ) -> Result<CronExpr> {
-    let (dialect, kinds) = resolve_layout(pinned, tokens.len())?;
+    let (dialect, kinds) = resolve_layout(pinned, tokens.len(), prefer_seconds)?;
 
     // Collect every field error, not just the first, so validation can report
     // all of a line's problems at once (SPEC §4.4).
     let mut fields = Vec::with_capacity(kinds.len());
     let mut errors = Vec::new();
     for (&kind, &(raw, span)) in kinds.iter().zip(tokens.iter()) {
-        match parse_field_token(raw, span, kind) {
+        match parse_field_token(raw, span, kind, dialect) {
             Ok(field) => fields.push(field),
             Err(err) => errors.push(err),
         }
@@ -240,6 +252,22 @@ fn build_expr(
         0 => {}
         1 => return Err(errors.pop().expect("len == 1")),
         _ => return Err(CronError::Multiple(errors)),
+    }
+
+    if matches!(dialect, Dialect::Quartz | Dialect::Aws) {
+        let (dom_index, dow_index) = match dialect {
+            Dialect::Aws => (2, 4),
+            Dialect::Quartz => (3, 5),
+            _ => unreachable!("only Quartz and AWS have a '?' day-field rule"),
+        };
+        let dom_unspecified = fields[dom_index].terms.as_slice() == [Term::NoSpecific];
+        let dow_unspecified = fields[dow_index].terms.as_slice() == [Term::NoSpecific];
+        if dom_unspecified == dow_unspecified {
+            return Err(CronError::DialectRule {
+                dialect,
+                message: "exactly one of day-of-month and day-of-week must be '?'",
+            });
+        }
     }
 
     let mut iter = fields.into_iter();
@@ -294,7 +322,12 @@ fn build_expr(
 }
 
 /// Parse one whole field (a comma-separated list of terms) into a [`Field`].
-fn parse_field_token(raw: &str, span: Option<Span>, kind: FieldKind) -> Result<Field> {
+fn parse_field_token(
+    raw: &str,
+    span: Option<Span>,
+    kind: FieldKind,
+    dialect: Dialect,
+) -> Result<Field> {
     let mut terms = Vec::new();
     let mut offset = 0usize;
 
@@ -311,9 +344,18 @@ fn parse_field_token(raw: &str, span: Option<Span>, kind: FieldKind) -> Result<F
             ));
         }
 
-        let term = parse_term(part, kind)
+        let term = parse_term(part, kind, dialect)
             .map_err(|err| CronError::field(kind, part.to_string(), part_span, err))?;
         terms.push(term);
+    }
+
+    if terms.len() > 1 && terms.iter().any(|term| matches!(term, Term::NoSpecific)) {
+        return Err(CronError::field(
+            kind,
+            raw,
+            span,
+            FieldError::QuestionMarkMustBeAlone(kind),
+        ));
     }
 
     let mut field = Field::new(kind, terms, raw);
@@ -326,13 +368,13 @@ fn parse_field_token(raw: &str, span: Option<Span>, kind: FieldKind) -> Result<F
 type FieldResult<T> = std::result::Result<T, FieldError>;
 
 /// Parse a single comma-delimited term (`*`, `?`, a value, a range, or a step).
-fn parse_term(token: &str, kind: FieldKind) -> FieldResult<Term> {
+fn parse_term(token: &str, kind: FieldKind, dialect: Dialect) -> FieldResult<Term> {
     if token == "*" {
         return Ok(Term::All);
     }
     if token == "?" {
-        return match kind {
-            FieldKind::DayOfMonth | FieldKind::DayOfWeek => Ok(Term::NoSpecific),
+        return match (kind, dialect.supports_special_tokens()) {
+            (FieldKind::DayOfMonth | FieldKind::DayOfWeek, true) => Ok(Term::NoSpecific),
             _ => Err(FieldError::NotAllowedHere {
                 token: "?",
                 field: kind,
@@ -342,13 +384,13 @@ fn parse_term(token: &str, kind: FieldKind) -> FieldResult<Term> {
 
     if let Some((base, step)) = token.split_once('/') {
         let step = parse_step(step)?;
-        let base = parse_step_base(base, kind)?;
+        let base = parse_step_base(base, kind, dialect)?;
         return Ok(Term::Step { base, step });
     }
 
     if let Some((a, b)) = token.split_once('-') {
-        let a = resolve_value(a, kind)?;
-        let b = resolve_value(b, kind)?;
+        let a = resolve_value(a, kind, dialect)?;
+        let b = resolve_value(b, kind, dialect)?;
         return if a > b {
             Err(FieldError::ReversedRange { start: a, end: b })
         } else {
@@ -356,7 +398,7 @@ fn parse_term(token: &str, kind: FieldKind) -> FieldResult<Term> {
         };
     }
 
-    resolve_value(token, kind).map(Term::Single)
+    resolve_value(token, kind, dialect).map(Term::Single)
 }
 
 /// Parse the `/n` portion of a step term: a plain positive integer.
@@ -368,20 +410,28 @@ fn parse_step(step: &str) -> FieldResult<u32> {
 }
 
 /// Parse the base of a step term (`*`, `a`, or `a-b`).
-fn parse_step_base(base: &str, kind: FieldKind) -> FieldResult<StepBase> {
+fn parse_step_base(base: &str, kind: FieldKind, dialect: Dialect) -> FieldResult<StepBase> {
     if base == "*" {
         return Ok(StepBase::Whole);
     }
     if let Some((a, b)) = base.split_once('-') {
-        let a = resolve_value(a, kind)?;
-        let b = resolve_value(b, kind)?;
+        let a = resolve_value(a, kind, dialect)?;
+        let b = resolve_value(b, kind, dialect)?;
         return if a > b {
             Err(FieldError::ReversedRange { start: a, end: b })
         } else {
             Ok(StepBase::Range(a, b))
         };
     }
-    resolve_value(base, kind).map(StepBase::From)
+    let start = resolve_value(base, kind, dialect)?;
+    if uses_sunday_one_numbering(dialect, kind)
+        || (kind == FieldKind::DayOfWeek
+            && matches!(dialect, Dialect::Kubernetes | Dialect::GithubActions))
+    {
+        Ok(StepBase::Range(start, 6))
+    } else {
+        Ok(StepBase::From(start))
+    }
 }
 
 /// Resolve a bare value token (no `*`, `?`, `-`, or `/`) to a bounds-checked
@@ -389,11 +439,13 @@ fn parse_step_base(base: &str, kind: FieldKind) -> FieldResult<StepBase> {
 /// (`JAN`, `MON`, …). Tokens containing the Quartz/AWS extension markers
 /// (`L`, `W`, `#`) that don't otherwise resolve are reported as requiring
 /// that dialect rather than as a generic parse failure.
-fn resolve_value(token: &str, kind: FieldKind) -> FieldResult<u32> {
+fn resolve_value(token: &str, kind: FieldKind, dialect: Dialect) -> FieldResult<u32> {
     if let Ok(n) = token.parse::<i64>() {
-        let (min, max) = kind.bounds();
+        let (min, max) = field_bounds(kind, dialect);
         return if n < i64::from(min) || n > i64::from(max) {
             Err(FieldError::OutOfRange { value: n, min, max })
+        } else if uses_sunday_one_numbering(dialect, kind) {
+            Ok(n as u32 - 1)
         } else {
             Ok(n as u32)
         };
@@ -415,6 +467,26 @@ fn resolve_value(token: &str, kind: FieldKind) -> FieldResult<u32> {
     } else {
         Err(FieldError::Malformed(token.to_string()))
     }
+}
+
+/// Inclusive numeric bounds for a field in a specific dialect.
+fn field_bounds(kind: FieldKind, dialect: Dialect) -> (u32, u32) {
+    if uses_sunday_one_numbering(dialect, kind) {
+        (1, 7)
+    } else if kind == FieldKind::DayOfWeek
+        && matches!(dialect, Dialect::Kubernetes | Dialect::GithubActions)
+    {
+        (0, 6)
+    } else if kind == FieldKind::Year && dialect == Dialect::Quartz {
+        (1970, 2099)
+    } else {
+        kind.bounds()
+    }
+}
+
+/// Whether this dialect uses Quartz/AWS's 1=Sunday weekday numbering.
+fn uses_sunday_one_numbering(dialect: Dialect, kind: FieldKind) -> bool {
+    kind == FieldKind::DayOfWeek && matches!(dialect, Dialect::Quartz | Dialect::Aws)
 }
 
 /// Whether `token` contains one of the Quartz/AWS extension markers, and
@@ -607,14 +679,67 @@ mod tests {
 
     #[test]
     fn question_mark_ok_in_day_of_week() {
-        let expr = parse("0 0 * * ?").unwrap();
+        let opts = ParseOptions::new().with_dialect(Dialect::Quartz);
+        let expr = parse_with("0 0 0 * * ?", &opts).unwrap();
         assert_eq!(expr.day_of_week.terms, vec![Term::NoSpecific]);
     }
 
     #[test]
     fn question_mark_ok_in_day_of_month() {
-        let expr = parse("0 0 ? * MON").unwrap();
+        let opts = ParseOptions::new().with_dialect(Dialect::Quartz);
+        let expr = parse_with("0 0 0 ? * MON", &opts).unwrap();
         assert_eq!(expr.day_of_month.terms, vec![Term::NoSpecific]);
+    }
+
+    #[test]
+    fn question_mark_is_rejected_in_posix() {
+        assert!(matches!(
+            parse("0 0 ? * *"),
+            Err(CronError::Field {
+                field: FieldKind::DayOfMonth,
+                kind: FieldError::NotAllowedHere { token: "?", .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn question_mark_must_be_the_only_value_in_its_field() {
+        let opts = ParseOptions::new().with_dialect(Dialect::Quartz);
+        assert!(matches!(
+            parse_with("0 0 0 ?,1 * MON", &opts),
+            Err(CronError::Field {
+                kind: FieldError::QuestionMarkMustBeAlone(FieldKind::DayOfMonth),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn quartz_and_aws_require_exactly_one_unspecified_day_field() {
+        let quartz = ParseOptions::new().with_dialect(Dialect::Quartz);
+        let aws = ParseOptions::new().with_dialect(Dialect::Aws);
+        assert!(matches!(
+            parse_with("0 0 0 * * MON", &quartz),
+            Err(CronError::DialectRule {
+                dialect: Dialect::Quartz,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_with("0 0 * * * 2030", &aws),
+            Err(CronError::DialectRule {
+                dialect: Dialect::Aws,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_with("0 0 0 ? * ?", &quartz),
+            Err(CronError::DialectRule {
+                dialect: Dialect::Quartz,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -632,7 +757,7 @@ mod tests {
     // --- field-count detection -------------------------------------------
 
     #[test]
-    fn six_fields_auto_detect_as_unix_seconds() {
+    fn six_fields_auto_detect_as_unix_seconds_by_default() {
         let expr = parse("30 0 9 * * MON-FRI").unwrap();
         assert_eq!(expr.dialect, Dialect::UnixSeconds);
         assert_eq!(expr.second.unwrap().terms, vec![Term::Single(30)]);
@@ -640,8 +765,19 @@ mod tests {
     }
 
     #[test]
+    fn six_fields_can_prefer_a_trailing_year() {
+        let opts = ParseOptions {
+            dialect: None,
+            prefer_seconds: false,
+        };
+        let expr = parse_with("0 9 ? * MON-FRI 2030", &opts).unwrap();
+        assert_eq!(expr.dialect, Dialect::Aws);
+        assert_eq!(expr.year.unwrap().terms, vec![Term::Single(2030)]);
+    }
+
+    #[test]
     fn seven_fields_auto_detect_as_quartz() {
-        let expr = parse("0 0 9 * * MON-FRI 2030").unwrap();
+        let expr = parse("0 0 9 ? * MON-FRI 2030").unwrap();
         assert_eq!(expr.dialect, Dialect::Quartz);
         assert_eq!(expr.year.unwrap().terms, vec![Term::Single(2030)]);
     }
@@ -649,16 +785,97 @@ mod tests {
     #[test]
     fn quartz_pinned_accepts_six_or_seven() {
         let opts = ParseOptions::new().with_dialect(Dialect::Quartz);
-        assert!(parse_with("0 0 9 * * MON-FRI", &opts).is_ok());
-        assert!(parse_with("0 0 9 * * MON-FRI 2030", &opts).is_ok());
+        assert!(parse_with("0 0 9 ? * MON-FRI", &opts).is_ok());
+        assert!(parse_with("0 0 9 ? * MON-FRI 2030", &opts).is_ok());
     }
 
     #[test]
     fn aws_pinned_requires_year() {
         let opts = ParseOptions::new().with_dialect(Dialect::Aws);
-        let expr = parse_with("0 9 * * MON-FRI 2030", &opts).unwrap();
+        let expr = parse_with("0 9 ? * MON-FRI 2030", &opts).unwrap();
         assert_eq!(expr.dialect, Dialect::Aws);
         assert_eq!(expr.year.unwrap().terms, vec![Term::Single(2030)]);
+    }
+
+    #[test]
+    fn year_bounds_are_dialect_specific() {
+        let quartz = ParseOptions::new().with_dialect(Dialect::Quartz);
+        let aws = ParseOptions::new().with_dialect(Dialect::Aws);
+
+        assert!(parse_with("0 0 0 ? * MON 2099", &quartz).is_ok());
+        assert!(matches!(
+            parse_with("0 0 0 ? * MON 2100", &quartz),
+            Err(CronError::Field {
+                kind: FieldError::OutOfRange {
+                    min: 1970,
+                    max: 2099,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(parse_with("0 0 ? * MON 2199", &aws).is_ok());
+        assert!(matches!(
+            parse_with("0 0 ? * MON 2200", &aws),
+            Err(CronError::Field {
+                kind: FieldError::OutOfRange {
+                    min: 1970,
+                    max: 2199,
+                    ..
+                },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn stepped_year_bounds_are_dialect_specific() {
+        let quartz = ParseOptions::new().with_dialect(Dialect::Quartz);
+        let aws = ParseOptions::new().with_dialect(Dialect::Aws);
+
+        assert!(parse_with("0 0 0 ? * MON 2090/2", &quartz).is_ok());
+        assert!(matches!(
+            parse_with("0 0 0 ? * MON 2100/2", &quartz),
+            Err(CronError::Field {
+                kind: FieldError::OutOfRange { max: 2099, .. },
+                ..
+            })
+        ));
+        assert!(parse_with("0 0 ? * MON 2190/2", &aws).is_ok());
+        assert!(matches!(
+            parse_with("0 0 ? * MON 2200/2", &aws),
+            Err(CronError::Field {
+                kind: FieldError::OutOfRange { max: 2199, .. },
+                ..
+            })
+        ));
+
+        assert!(parse_with("0 0 0 ? * MON */10", &quartz).is_ok());
+        assert!(parse_with("0 0 ? * MON */10", &aws).is_ok());
+    }
+
+    #[test]
+    fn quartz_and_aws_weekday_numbers_are_normalized() {
+        let quartz = ParseOptions::new().with_dialect(Dialect::Quartz);
+        let aws = ParseOptions::new().with_dialect(Dialect::Aws);
+
+        let sunday = parse_with("0 0 0 ? * 1", &quartz).unwrap();
+        assert_eq!(sunday.day_of_week.terms, vec![Term::Single(0)]);
+        let saturday = parse_with("0 0 0 ? * 7", &quartz).unwrap();
+        assert_eq!(saturday.day_of_week.terms, vec![Term::Single(6)]);
+        let range = parse_with("0 0 0 ? * 1-7", &quartz).unwrap();
+        assert_eq!(range.day_of_week.terms, vec![Term::Range(0, 6)]);
+        let step = parse_with("0 0 0 ? * 2/2", &quartz).unwrap();
+        assert_eq!(
+            step.day_of_week.terms,
+            vec![Term::Step {
+                base: StepBase::Range(1, 6),
+                step: 2,
+            }]
+        );
+        let aws_sunday = parse_with("0 0 ? * 1 2030", &aws).unwrap();
+        assert_eq!(aws_sunday.day_of_week.terms, vec![Term::Single(0)]);
+        assert!(parse_with("0 0 ? * 0 2030", &aws).is_err());
     }
 
     #[test]
@@ -667,6 +884,8 @@ mod tests {
         let gha = ParseOptions::new().with_dialect(Dialect::GithubActions);
         assert!(parse_with("0 9 * * 1-5", &k8s).is_ok());
         assert!(parse_with("0 9 * * 1-5", &gha).is_ok());
+        assert!(parse_with("0 9 * * 7", &k8s).is_err());
+        assert!(parse_with("0 9 * * 7", &gha).is_err());
     }
 
     // --- error cases -------------------------------------------------------

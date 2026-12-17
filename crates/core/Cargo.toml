@@ -1,6 +1,6 @@
 [package]
 name = "cronlens-core"
-description = "The pure, I/O-free engine behind cronlens: parse, describe, schedule and analyze cron expressions across dialects."
+description = "The pure, I/O-free cronlens engine for parsing, describing, scheduling, analyzing, and converting cron expressions."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,7 +17,6 @@ chrono.workspace = true
 chrono-tz.workspace = true
 
 [dev-dependencies]
-insta.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

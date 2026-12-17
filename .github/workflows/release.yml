@@ -16,9 +16,22 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   BIN_NAME: cronlens
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
 
 jobs:
+  verify:
+    name: verify release source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --all-features
+
   build:
+    needs: verify
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -43,6 +56,8 @@ jobs:
             archive: zip
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -66,7 +81,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          tag="${GITHUB_REF_NAME:-${{ github.event.inputs.tag }}}"
+          tag="${RELEASE_TAG}"
           staging="${BIN_NAME}-${tag}-${{ matrix.target }}"
           mkdir "$staging"
           cp "target/${{ matrix.target }}/release/${BIN_NAME}" "$staging/"
@@ -78,7 +93,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "${{ github.event.inputs.tag }}" }
+          $tag = $env:RELEASE_TAG
           $staging = "$env:BIN_NAME-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Path $staging | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/$env:BIN_NAME.exe" $staging
@@ -89,7 +104,7 @@ jobs:
       - name: Extract release notes from CHANGELOG
         shell: bash
         run: |
-          tag="${GITHUB_REF_NAME:-${{ github.event.inputs.tag }}}"
+          tag="${RELEASE_TAG}"
           version="${tag#v}"
           awk -v ver="$version" '
             $0 ~ ("^## \\[" ver "\\]") {found=1; next}

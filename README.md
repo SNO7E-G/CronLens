@@ -4,9 +4,12 @@
 
 **cron for humans — with a safety net.**
 
-Paste a cron expression and get plain English, the next runs in any timezone, and
-warnings for the things that actually break cron jobs in production: DST
-transitions, overlapping runs, and thundering-herd scheduling.
+Paste a cron expression and get plain English, the next runs in a timezone, and
+warnings for DST transitions and the day-of-month/day-of-week OR trap. Supply a
+runtime estimate to detect overlaps in the upcoming run window. `cronlens lint`
+scans a crontab file for parse errors and several schedule hazards; broader lint
+rules remain on the roadmap. A limited cross-dialect conversion preview is
+available for five cron targets.
 
 [![CI](https://github.com/SNO7E-G/CronLens/actions/workflows/ci.yml/badge.svg)](https://github.com/SNO7E-G/CronLens/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
@@ -35,9 +38,10 @@ So developers still ship cron jobs that:
 - **stack overlapping runs** because a 40-minute job is scheduled every 30
   minutes and nothing warned that it would.
 
-**cronlens is the missing middle:** one CLI that reads the schedule the way a
-human would, tells you exactly when it will run, and flags the failure modes
-*before* they reach production.
+**cronlens is the missing middle:** one CLI that explains a schedule, shows its
+upcoming runs, and warns about supported hazards such as DST gaps, repeated
+hours, day-field OR behavior, and overlaps for a supplied runtime estimate.
+Broader production linting is on the roadmap.
 
 ```console
 $ cronlens "0 9 * * 1-5"
@@ -52,21 +56,38 @@ At 9:00 AM, Monday through Friday.
 | Next runs                    |     ❌    |      ✅      |    ✅    |      ✅      |
 | Timezone aware               |     ❌    |      ❌      |    ✅    |      ✅      |
 | **DST skip / double warnings** |   ❌    |      ❌      | math only |    ✅      |
-| **Overlap detection**        |     ❌    |      ❌      |    ❌    |    ✅ *(unique)* |
-| **Whole-crontab lint**       |     ❌    |    partial   |    ❌    |    ✅ *(rare)* |
-| Cross-dialect convert        |     ❌    |      ❌      |    ❌    |      ✅      |
+| **Overlap detection**        |     ❌    |      ❌      |    ❌    | ⚠ fixed-duration window |
+| **Whole-crontab lint**       |     ❌    |    partial   |    ❌    | ⚠ initial rules |
+| Cross-dialect convert        |     ❌    |      ❌      |    ❌    | ⚠ limited preview |
 | Runs in your terminal / CI   |     ❌    |      ❌      | library  |      ✅      |
 
-Three capabilities are genuinely rare or unique:
+Current differentiators:
 
-1. **Overlap detection.** Give cronlens a job duration and it warns when runs
-   will pile up: *"runs every 30m but averages 42m — run #2 starts 12m before
-   run #1 finishes."*
-2. **Whole-crontab linting.** Point it at a real crontab and it lints *across*
-   jobs — thundering-herd at `0 0`, duplicate schedules, DST-dangerous minutes.
-3. **DST-aware, human-readable warnings in a terminal.** The math exists in
-   libraries; the plain-English *"this run will be skipped on March 9"* in your
-   shell does not.
+1. **DST-aware next runs and warnings.** The CLI identifies nonexistent spring-
+   forward wall times and repeated fall-back times, and lists both actual
+   occurrences in a fall-back hour.
+2. **Day-field OR-trap note.** When both POSIX day fields are restricted, cron
+   matches either field; cronlens calls out that surprising behavior.
+3. **Schedule review.** `--diff` compares human-readable descriptions and
+   annual run counts.
+4. **Fixed-duration overlap checks.** `--duration` compares actual upcoming
+   starts, including both fall-back occurrences, with an estimated runtime.
+5. **Initial crontab linting.** `lint` parses five-field job entries and reports
+   semantic duplicates, the day-field OR-trap, every-minute schedules, and
+   same-time starts whose date constraints coincide.
+6. **Loss-aware conversion preview.** `--to` converts supported ordinary cron
+   expressions among POSIX, Quartz, AWS EventBridge, Kubernetes, and GitHub
+   Actions. It warns about dropped precision/year restrictions, notes that
+   GitHub Actions timezone settings live in workflow metadata, and refuses
+   day-field combinations it cannot preserve.
+
+Linting does not yet handle shell continuations, validate `CRON_TZ` values, or
+emit SARIF; synchronized-start checks require identical hour/minute masks and
+matching raw `CRON_TZ` assignments. The converter is intentionally limited:
+`systemd OnCalendar` and Quartz `L`/`W`/`#` parsing are not supported. Quartz
+conversion also rejects years beyond 2099; AWS supports years through 2199.
+Overlap analysis covers only the requested upcoming-run window and a fixed
+runtime estimate; it does not infer durations from logs.
 
 ## Install
 
@@ -101,10 +122,19 @@ Next 4 runs (America/New_York):
 cronlens --verbose "0 0 1 * *"                # field-by-field breakdown
 cronlens "*/15 * * * *" --utc                 # runs in UTC
 cronlens "0 3 * * *" --from 2026-03-01        # anchor the run list at a date
+cronlens "* * * * *" --from 2026-11-01T01:30:00-05:00 # select a fold occurrence
 cronlens "30 2 * * *" --tz America/New_York   # ⚠ warns about the DST-skipped run
 cronlens "0 9 * * 1-5" --format json          # machine-readable output for CI
 cronlens "0 9 * * 1-5" --diff "0 9 * * *"     # compare a schedule change
+cronlens "0 9 * * 1-5" --diff "0 9 * * *" --format json
 cronlens --dialect quartz "0 0 12 * * ?"      # pin a dialect
+cronlens --dialect github-actions "0 9 * * 1-5" # defaults to UTC
+cronlens --dialect github-actions --tz America/New_York "0 9 * * 1-5" # model schedule.timezone
+cronlens "*/30 * * * *" --duration 42m --next 4 # compare runtime with actual starts
+cronlens lint ./crontab --format json          # user-crontab audit
+cronlens lint /etc/crontab --system            # system crontab's user column
+cronlens "0 9 * * 1-5" --to aws                # convert to EventBridge syntax
+cronlens "0 9 * * 1-5" --to github-actions --format json
 cronlens "0 9 * * 1-5" --next 0               # translation only, no run list
 ```
 
@@ -117,9 +147,10 @@ $ cronlens "30 2 * * *" --tz America/New_York --from 2027-03-12 --next 5
 ⚠ 2027-03-14 02:30 does not exist (spring-forward) — this run will be SKIPPED.
 ```
 
-Timezone/DST math is correct across transitions, and invalid input is reported
-per field with a non-zero exit code, so `cronlens` works as a CI gate. More
-commands — `lint`, `convert`, `diff`, `gen` — arrive with the releases below.
+The scheduler models DST gaps and repeated hours, and invalid input is reported
+with field-level errors and a non-zero exit code. `--diff`, fixed-duration
+`--duration` overlap analysis, an initial `lint` command, and the limited
+`--to` conversion preview are available; deterministic `gen` remains planned.
 
 ## Roadmap
 
@@ -131,9 +162,9 @@ cronlens ships in small, well-tested increments. Each phase is a release.
 | ✅ v0.2 | Timing         | Next-run engine (DST-correct, croniter-verified), `--tz` / `--next` / `--from`, multi-error validation |
 | ✅ v0.3 | Safety net     | DST skip/double warnings, `--format json`, CI exit codes         |
 | ✅ v0.4 | Review         | `--diff` (before/after + runs/year), day-field OR-trap detector  |
-| v0.5    | Quartz         | Quartz `L` / `W` / `#` day extensions, `--dst-policy`            |
-| v0.6    | Differentiators| Overlap detection, whole-crontab `lint`, SARIF output             |
-| v0.8    | Interop        | Cross-dialect `convert`, `diff`, deterministic `gen` (English → cron) |
+| ✅ v0.5 | Interop preview | Loss-aware `--to` for POSIX, Quartz, AWS, Kubernetes, and GitHub Actions |
+| v0.6    | Guardrails      | Quartz `L` / `W` / `#`, `--dst-policy`, broader lint, SARIF, richer overlap analysis |
+| v0.8    | Synthesis       | Deterministic `gen` (English → cron) |
 | v1.0    | Polish & reach | `--calendar` heatmap, `.ics` export, WASM playground, distribution |
 
 ## Architecture
@@ -143,8 +174,8 @@ future WASM playground, a pre-commit hook, and a language server.
 
 ```
 crates/
-├── core/   # parse → describe → schedule → analyze → convert (no I/O)
-└── cli/    # thin shell: args, rendering, colors, exit codes
+├── core/   # parse → describe → schedule → DST/overlap analysis → conversion
+├── cli/    # args, file-level lint parsing, rendering, and exit codes
 ```
 
 Timezone and DST math is delegated to the battle-tested IANA database via
@@ -153,8 +184,9 @@ Timezone and DST math is delegated to the battle-tested IANA database via
 ## Contributing
 
 Issues and PRs are welcome. See [CONTRIBUTING](CONTRIBUTING.md) and the
-[Code of Conduct](CODE_OF_CONDUCT.md). The whole engine is snapshot- and
-property-tested; correctness is the product.
+[Code of Conduct](CODE_OF_CONDUCT.md). The current test suite includes golden
+translation cases and differential schedule fixtures; expanding dialect and
+CLI-contract coverage is an ongoing priority.
 
 ## License
 
